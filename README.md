@@ -1,4 +1,4 @@
-# PRISM-Flux (`FLUX.2-klein-base-4B`)
+# PRISM-Flux
 
 [![arXiv](https://img.shields.io/badge/arXiv-2504.14219-b31b1b.svg)](https://arxiv.org/abs/2504.14219)
 [![Hugging Face Model](https://img.shields.io/badge/🤗%20Model-adirik%2Fprism--flux2--klein--4B-blue)](https://huggingface.co/adirik/prism-flux2-klein-4B)
