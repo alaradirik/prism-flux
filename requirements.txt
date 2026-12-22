@@ -1,0 +1,14 @@
+torch>=2.5.0
+torchvision
+accelerate
+transformers>=4.51.0
+safetensors
+einops
+huggingface_hub>=0.25.0
+numpy
+pillow
+tqdm
+packaging
+opencv-python-headless
+scipy
+gradio>=4.44.0,<6
