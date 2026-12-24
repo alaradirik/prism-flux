@@ -158,6 +158,25 @@ decomp = pipe(
 )
 decomp["images"]["albedo"].save("albedo.png")
 decomp["images"]["normal"].save("normal.png")
+
+# 3. X -> RGB
+rendered = pipe(
+    prompt="A cozy vintage jazz lounge illuminated by warm golden brass chandeliers.",
+    cond_images={
+        "albedo": Image.open("examples/demo_assets/yellowparrot/albedo.png").convert("RGB"),
+        "normal": Image.open("examples/demo_assets/yellowparrot/normal.png").convert("RGB"),
+        "depth": Image.open("examples/demo_assets/yellowparrot/depth.png").convert("RGB"),
+        "roughness": Image.open("examples/demo_assets/yellowparrot/roughness.png").convert("RGB"),
+        "metallic": Image.open("examples/demo_assets/yellowparrot/metallic.png").convert("RGB"),
+    },
+    width=688,
+    height=512,
+    num_inference_steps=30,
+    cfg_scale=4.0,
+    cond_cfg_scale=1.6,
+    seed=42,
+)
+rendered["images"]["rgb"].save("x2rgb.png")
 ```
 
 ---
