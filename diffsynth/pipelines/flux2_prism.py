@@ -48,7 +48,6 @@ def build_multimodal_ids(
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Build 4D RoPE `img_ids` (N_vis, 4) and `modality_ids` (N_vis,) for active modalities.
-
     Every modality shares identical spatial (h, w) coordinates so cross-modal attention is
     pixel-aligned, with modality index placed on RoPE axis-0 (`t = 10 * idx`, RGB at `t = 0`).
     """
@@ -142,7 +141,6 @@ class Flux2PRISMPipeline:
         token: Optional[Union[bool, str]] = None,
     ) -> "Flux2PRISMPipeline":
         """Load bundled PRISM-Flux from a Hugging Face repo ID or local directory.
-
         The bundle contains `transformer/prism_dit_ema.safetensors`, `vae/`, `text_encoder/`, and
         `tokenizer/` so only the PRISM DiT is downloaded and loaded (no redundant base transformer).
         """
@@ -295,11 +293,11 @@ class Flux2PRISMPipeline:
         cond_masks: Optional[Dict[str, Union[np.ndarray, torch.Tensor, Image.Image]]] = None,
         num_inference_steps: int = 30,
         cfg_scale: float = 4.0,
+        cond_cfg_scale: float = 1.0,
         seed: Optional[int] = None,
         progress_bar: bool = True,
     ) -> Dict[str, Union[Dict[str, Image.Image], Dict[str, torch.Tensor]]]:
         """Run unified PRISM generation / inverse rendering / forward rendering / flexible inpainting.
-
         Args:
             prompt: Text prompt (use "" with cfg_scale=1.0 for RGB->X inverse rendering).
             height, width: Output resolution (must be multiples of 16; trained on 688x512 and 512x512).
@@ -310,9 +308,10 @@ class Flux2PRISMPipeline:
                 clean condition and 0/False = generate/inpaint. If a modality is in `cond_images`
                 and absent from `cond_masks`, all its patches are kept clean.
             num_inference_steps: Rectified flow Euler steps (30-50 recommended).
-            cfg_scale: Classifier-free guidance scale (1.0 disables CFG).
+            cfg_scale: Text classifier-free guidance scale (1.0 disables text CFG).
+            cond_cfg_scale: Conditioning modality CFG scale dropping `cond_images` in the
+                unconditional branch (1.0 disables; 1.5-1.7 recommended for crisp X->RGB / relight).
             seed: Optional RNG seed.
-
         Returns:
             {"images": {mod: PIL.Image}, "tensors": {mod: Tensor[3, H, W] in [-1, 1]}}
         """
@@ -328,9 +327,10 @@ class Flux2PRISMPipeline:
         lh, lw = height // PATCH_STRIDE, width // PATCH_STRIDE
         n_tok = lh * lw
 
-        # Encode text prompts (batched in a single Qwen3 call when CFG is active)
-        use_cfg = cfg_scale > 1.0
-        if use_cfg:
+        # Encode text prompts (batched in a single Qwen3 call when text or conditioning CFG is active)
+        use_text_cfg = cfg_scale > 1.0 and prompt != negative_prompt
+        use_cond_cfg = cond_cfg_scale > 1.0 and bool(cond_images)
+        if use_text_cfg or use_cond_cfg:
             pe_both, tid_both = self.encode_prompts([prompt, negative_prompt])
             prompt_embeds_pos, text_ids_pos = pe_both[0:1], tid_both[0:1]
             prompt_embeds_neg, text_ids_neg = pe_both[1:2], tid_both[1:2]
@@ -393,12 +393,18 @@ class Flux2PRISMPipeline:
         token_is_cond = torch.cat([cond_mask_by_mod[m] for m in active_modalities], dim=1)  # (1, M*n_tok)
         cond_mask_3d = token_is_cond.unsqueeze(-1)
 
-        # Initialize Gaussian noise across all active modality tokens
+        # Initialize Gaussian noise across all active modality tokens (integrate Euler in fp32)
         gen = torch.Generator(device="cpu")
         if seed is not None:
             gen.manual_seed(int(seed))
-        x = torch.randn(x0_cond.shape, generator=gen, dtype=torch.float32).to(device=self.device, dtype=self.torch_dtype)
-        x = torch.where(cond_mask_3d, x0_cond, x)
+        x_f32 = torch.randn(x0_cond.shape, generator=gen, dtype=torch.float32).to(device=self.device)
+        x_f32 = torch.where(cond_mask_3d, x0_cond.float(), x_f32)
+        cond_noise = (
+            torch.randn(x0_cond.shape, generator=gen, dtype=torch.float32).to(device=self.device)
+            if use_cond_cfg
+            else None
+        )
+        no_cond = torch.zeros_like(token_is_cond)
 
         img_ids, modality_ids = build_multimodal_ids(active_modalities, lh, lw, device=self.device)
 
@@ -408,35 +414,61 @@ class Flux2PRISMPipeline:
         iterator = tqdm(enumerate(infer_scheduler.timesteps), total=len(infer_scheduler.timesteps), disable=not progress_bar)
         self.dit.eval()
         for _, timestep in iterator:
-            t_in = (timestep.to(device=self.device, dtype=self.torch_dtype) / 1000.0).view(1)
-            x = torch.where(cond_mask_3d, x0_cond, x)
+            sigma = float(timestep.item()) / 1000.0
+            t_in = torch.tensor([sigma], device=self.device, dtype=self.torch_dtype)
+            x_in = torch.where(cond_mask_3d, x0_cond, x_f32.to(self.torch_dtype))
 
             with torch.amp.autocast(device_type=self.device.type, dtype=self.torch_dtype, enabled=(self.device.type == "cuda")):
                 v_pos = self.dit(
-                    hidden_states=x,
+                    hidden_states=x_in,
                     encoder_hidden_states=prompt_embeds_pos,
                     timestep=t_in,
                     img_ids=img_ids,
                     txt_ids=text_ids_pos,
                     modality_ids=modality_ids,
                     token_is_cond=token_is_cond,
-                )
-                if use_cfg and prompt_embeds_neg is not None and text_ids_neg is not None:
-                    v_neg = self.dit(
-                        hidden_states=x,
+                ).float()
+
+                if use_text_cfg and prompt_embeds_neg is not None and text_ids_neg is not None:
+                    v_neg_txt = self.dit(
+                        hidden_states=x_in,
                         encoder_hidden_states=prompt_embeds_neg,
                         timestep=t_in,
                         img_ids=img_ids,
                         txt_ids=text_ids_neg,
                         modality_ids=modality_ids,
                         token_is_cond=token_is_cond,
+                    ).float()
+                else:
+                    v_neg_txt = v_pos
+
+                if use_cond_cfg and cond_noise is not None and prompt_embeds_neg is not None and text_ids_neg is not None:
+                    x_uncond = torch.where(
+                        cond_mask_3d,
+                        ((1.0 - sigma) * x0_cond.float() + sigma * cond_noise).to(self.torch_dtype),
+                        x_in,
                     )
-                    v_pred = v_neg + cfg_scale * (v_pos - v_neg)
+                    v_uncond = self.dit(
+                        hidden_states=x_uncond,
+                        encoder_hidden_states=prompt_embeds_neg,
+                        timestep=t_in,
+                        img_ids=img_ids,
+                        txt_ids=text_ids_neg,
+                        modality_ids=modality_ids,
+                        token_is_cond=no_cond,
+                    ).float()
+                    v_pred = v_uncond + cond_cfg_scale * (v_neg_txt - v_uncond) + (
+                        cfg_scale * (v_pos - v_neg_txt) if use_text_cfg else 0.0
+                    )
+                elif use_text_cfg:
+                    v_pred = v_neg_txt + cfg_scale * (v_pos - v_neg_txt)
                 else:
                     v_pred = v_pos
 
-            x = infer_scheduler.step(v_pred.to(self.torch_dtype), timestep, x).to(self.torch_dtype)
-            x = torch.where(cond_mask_3d, x0_cond, x)
+            x_f32 = infer_scheduler.step(v_pred, timestep, x_f32)
+            x_f32 = torch.where(cond_mask_3d, x0_cond.float(), x_f32)
+
+        x = x_f32.to(self.torch_dtype)
 
         # Unpack & decode each modality independently via Flux2VAE
         tensors_out: Dict[str, torch.Tensor] = {}

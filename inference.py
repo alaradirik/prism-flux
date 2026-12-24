@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Unified PRISM-Flux inference CLI.
-
 Supports all 5 PRISM modes from a single model loaded directly from Hugging Face:
   - t2rgbx  : Text prompt -> RGB + 6 aligned intrinsic maps
   - rgb2x   : RGB photo -> Albedo, Normal, Depth, Irradiance, Roughness, Metallic
@@ -95,7 +94,13 @@ def main() -> None:
     parser.add_argument("--height", type=int, default=512)
     parser.add_argument("--steps", type=int, default=30)
     parser.add_argument("--steps_inv", type=int, default=25, help="Stage-1 RGB->X steps for relight/inpaint")
-    parser.add_argument("--cfg_scale", type=float, default=None, help="Default: 1.0 for rgb2x, 4.0 otherwise")
+    parser.add_argument("--cfg_scale", type=float, default=None, help="Text CFG scale (default: 1.0 for rgb2x, 4.0 otherwise)")
+    parser.add_argument(
+        "--cond_cfg_scale",
+        type=float,
+        default=None,
+        help="Intrinsic conditioning CFG scale dropping cond_images in v_uncond (default: 1.6 for x2rgb/relight, 1.0 otherwise)",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--modalities", type=str, default=",".join(MODALITIES))
     parser.add_argument("--output_dir", type=str, required=True)
@@ -130,6 +135,9 @@ def main() -> None:
             cfg_scale = 5.0
         else:
             cfg_scale = 4.0
+    cond_cfg_scale = args.cond_cfg_scale
+    if cond_cfg_scale is None:
+        cond_cfg_scale = 1.6 if args.mode in ("x2rgb", "relight") else 1.0
     prompt = "" if (args.mode == "rgb2x" and not args.prompt) else args.prompt
 
     target_modalities = [m.strip() for m in args.modalities.split(",") if m.strip()]
@@ -194,6 +202,7 @@ def main() -> None:
             cond_images=rel_cond,
             num_inference_steps=args.steps,
             cfg_scale=cfg_scale,
+            cond_cfg_scale=cond_cfg_scale,
             seed=args.seed + 1,
         )
     elif args.mode == "inpaint" and "rgb" in cond_images and len(cond_images) == 1 and "rgb" in cond_masks:
@@ -246,6 +255,7 @@ def main() -> None:
             cond_masks=cond_masks,
             num_inference_steps=args.steps,
             cfg_scale=cfg_scale,
+            cond_cfg_scale=cond_cfg_scale,
             seed=args.seed,
         )
 

@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Interactive Gradio Demo for PRISM-Flux (FLUX.2-klein-base-4B).
-
 5 unified modes powered by a single model loaded from Hugging Face:
   1. Text -> RGBX   : Prompt -> full pixel-aligned RGBX set (RGB + 6 intrinsic maps).
   2. RGB -> X       : Upload an RGB photo -> decomposes into Albedo, Normal, Depth, Irradiance, Roughness, Metallic.
   3. X -> RGB       : Provide any subset of intrinsic maps + optional prompt -> renders photorealistic RGB.
   4. Relighting     : Upload an RGB photo + desired lighting -> internally runs RGB->X, omits Irradiance, and re-renders X->RGB.
   5. Masked Editing : Paint over a region on an RGB photo + edit prompt -> internally runs RGB->X and edits the masked region across RGBX.
-
 Launch:
     python app.py
     python app.py --model_id adirik/prism-flux2-klein-4B --share
@@ -191,7 +189,7 @@ def build_demo(
         imgs = out["images"]
         return make_full_rgbx_set(imgs), images_to_gallery(imgs)
 
-    def run_x2rgb(albedo, normal, depth, irradiance, roughness, metallic, prompt, steps, cfg, seed):
+    def run_x2rgb(albedo, normal, depth, irradiance, roughness, metallic, prompt, steps, cfg, cond_cfg, seed):
         cond: Dict[str, Image.Image] = {}
         ref_im: Optional[Image.Image] = None
         for m, im in [
@@ -219,13 +217,14 @@ def build_demo(
             cond_images=cond,
             num_inference_steps=int(steps),
             cfg_scale=float(cfg),
+            cond_cfg_scale=float(cond_cfg),
             seed=int(seed),
             progress_bar=False,
         )
         imgs = out["images"]
         return imgs["rgb"], make_full_rgbx_set(imgs), images_to_gallery(imgs)
 
-    def run_relight(rgb_in, lighting_prompt, target_irr, steps_inv, steps_rel, cfg, seed):
+    def run_relight(rgb_in, lighting_prompt, target_irr, steps_inv, steps_rel, cfg, cond_cfg, seed):
         """Internal two-stage relighting: RGB -> X, then X (omitting Irradiance) + lighting prompt -> RGB + Irradiance."""
         if rgb_in is None:
             raise gr.Error("Upload or pick an RGB photo first.")
@@ -256,6 +255,7 @@ def build_demo(
             cond_images=cond,
             num_inference_steps=int(steps_rel),
             cfg_scale=float(cfg),
+            cond_cfg_scale=float(cond_cfg),
             seed=int(seed) + 1,
             progress_bar=False,
         )
@@ -440,7 +440,8 @@ def build_demo(
                         t3_btn = gr.Button("Render RGB", variant="primary")
                         with gr.Accordion("Advanced Settings", open=False):
                             t3_steps = gr.Slider(10, 60, value=30, step=1, label="Steps")
-                            t3_cfg = gr.Slider(1.0, 8.0, value=4.0, step=0.5, label="CFG Scale")
+                            t3_cfg = gr.Slider(1.0, 8.0, value=4.0, step=0.5, label="Text CFG Scale")
+                            t3_cond_cfg = gr.Slider(1.0, 2.5, value=1.6, step=0.1, label="Intrinsic Conditioning CFG")
                             t3_seed = gr.Number(value=42, precision=0, label="Seed")
                     with gr.Column(scale=1):
                         t3_rgb = gr.Image(label="Rendered RGB", type="pil")
@@ -501,7 +502,8 @@ def build_demo(
                             t4_irr = gr.Image(label="Optional Target Irradiance Map", type="pil", height=140)
                             t4_steps_inv = gr.Slider(10, 50, value=25, step=1, label="Decomposition Steps")
                             t4_steps_rel = gr.Slider(10, 60, value=30, step=1, label="Relighting Steps")
-                            t4_cfg = gr.Slider(1.0, 8.0, value=4.5, step=0.5, label="CFG Scale")
+                            t4_cfg = gr.Slider(1.0, 8.0, value=4.5, step=0.5, label="Text CFG Scale")
+                            t4_cond_cfg = gr.Slider(1.0, 2.5, value=1.6, step=0.1, label="Intrinsic Conditioning CFG")
                             t4_seed = gr.Number(value=42, precision=0, label="Seed")
                     with gr.Column(scale=1):
                         t4_cmp = gr.Image(label="Original vs. Relit RGB", type="pil")
@@ -615,12 +617,12 @@ def build_demo(
         )
         t3_btn.click(
             run_x2rgb,
-            inputs=[t3_alb, t3_nrm, t3_dep, t3_irr, t3_rgh, t3_met, t3_prompt, t3_steps, t3_cfg, t3_seed],
+            inputs=[t3_alb, t3_nrm, t3_dep, t3_irr, t3_rgh, t3_met, t3_prompt, t3_steps, t3_cfg, t3_cond_cfg, t3_seed],
             outputs=[t3_rgb, t3_full, t3_gal],
         )
         t4_btn.click(
             run_relight,
-            inputs=[t4_rgb, t4_prompt, t4_irr, t4_steps_inv, t4_steps_rel, t4_cfg, t4_seed],
+            inputs=[t4_rgb, t4_prompt, t4_irr, t4_steps_inv, t4_steps_rel, t4_cfg, t4_cond_cfg, t4_seed],
             outputs=[t4_cmp, t4_full, t4_gal],
         )
         t5_btn.click(

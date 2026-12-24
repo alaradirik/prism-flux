@@ -1,5 +1,4 @@
 """PRISM 7-modality definitions, physical encodings/decodings, buckets, and task/mask sampling.
-
 Modalities (M = 7):
     0: rgb        - sRGB [0, 1] -> [-1, 1]
     1: albedo     - sRGB diffuse albedo (linear^(1/2.2)) [0, 1] -> [-1, 1]
@@ -8,7 +7,6 @@ Modalities (M = 7):
     4: irradiance - Bijective Reinhard-sRGB HDR diffuse irradiance ((e/(1+e))^(1/2.2)) -> [-1, 1]
     5: roughness  - Linear PBR roughness [0, 1] -> [-1, 1] (3-ch)
     6: metallic   - Linear PBR metallic [0, 1] -> [-1, 1] (3-ch)
-
 All target resolutions keep shortest side >= 512 and are multiples of 16 (Flux2VAE 8x8 + 2x2 patchify).
 """
 
@@ -88,7 +86,6 @@ def _crop_box(
     crop_offset: float = 0.5,
 ) -> Tuple[int, int, int, int]:
     """Return (x0, y0, crop_w, crop_h) matching dst aspect ratio inside src.
-
     `crop_offset` in [0, 1] slides the crop window along the excess axis (0.5 = center crop).
     """
     crop_offset = float(np.clip(crop_offset, 0.0, 1.0))
@@ -115,7 +112,6 @@ def resize_crop_image(
     crop_offset: float = 0.5,
 ) -> np.ndarray:
     """Aspect-preserving crop (centered by default, or shifted by `crop_offset`) then resize.
-
     Modes:
       - 'rgb'    : INTER_AREA when downscaling, INTER_LANCZOS4 when upscaling
       - 'normal' : bilinear resize + L2 re-normalization onto unit sphere (expects float [-1, 1] or uint8)
@@ -202,7 +198,6 @@ def encode_depth_to_disparity(
     max_depth: float = 200.0,
 ) -> torch.Tensor:
     """Encode planar metric depth (meters) -> affine-invariant percentile disparity in [-1, 1] (3, H, W).
-
     Near objects -> +1 (white); far background / sky -> -1 (black).
     Robust [P2, P98] stretch preserves foreground face/object precision across indoor & outdoor scales.
     """
@@ -224,7 +219,6 @@ def encode_depth_to_disparity(
 
 def encode_irradiance_hdr(irr_lin_hw3: np.ndarray) -> torch.Tensor:
     """Bijective Reinhard-sRGB HDR irradiance -> [-1, 1] (3, H, W).
-
     Maps e in [0, inf) -> y = (e / (1 + e))^(1/2.2) in [0, 1), preserving bright lamps/windows
     without clipping while staying exactly invertible back to linear HDR irradiance.
     """
@@ -324,8 +318,17 @@ def modality_tensor_to_pil(modality: str, t_m11: torch.Tensor) -> Image.Image:
 def pil_to_modality_tensor(img: Image.Image, width: int, height: int, modality: str = "rgb") -> torch.Tensor:
     """Convert a user-supplied PIL image into a (3, H, W) [-1, 1] tensor at target (width, height)."""
     arr = np.array(img.convert("RGB"))
-    arr = resize_crop_image(arr, width, height, mode="normal" if modality == "normal" else "rgb")
+    if modality == "depth" and int((arr.max(axis=-1) - arr.min(axis=-1)).max()) > 10:
+        # Invert Inferno colormap (saved by modality_tensor_to_pil) back to grayscale disparity
+        lut = cv2.cvtColor(
+            cv2.applyColorMap(np.arange(256, dtype=np.uint8)[:, None], cv2.COLORMAP_INFERNO),
+            cv2.COLOR_BGR2RGB,
+        )[:, 0, :].astype(np.float32)  # (256, 3)
+        flat = arr.reshape(-1, 3).astype(np.float32)
+        d2 = (flat ** 2).sum(1, keepdims=True) + (lut ** 2).sum(1)[None, :] - 2.0 * (flat @ lut.T)
+        gray = np.argmin(d2, axis=1).reshape(arr.shape[:2]).astype(np.uint8)
+        arr = np.repeat(gray[..., None], 3, axis=-1)
+    arr = resize_crop_image(arr, width, height, mode="normal" if modality == "normal" else ("depth" if modality == "depth" else "rgb"))
     if modality == "normal":
         return encode_normal_u8(arr)
     return _hwc01_to_chw_m11(arr.astype(np.float32) / 255.0)
-
